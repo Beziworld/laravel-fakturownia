@@ -20,7 +20,7 @@ const INVOICE = [
     'buyer_tax_no' => '5261040828', 'token' => 'abc123', 'gov_status' => 'ok', 'gov_id' => '5261040828-20261104-ABC',
 ];
 
-it('creates an invoice with the token in the body', function (): void {
+it('creates an invoice with the token in the authorization header', function (): void {
     Http::fake([FAKTUROWNIA . '/invoices.json' => Http::response(INVOICE, 201)]);
 
     $invoice = Fakturownia::createInvoice(new InvoiceRequest(
@@ -40,7 +40,8 @@ it('creates an invoice with the token in the body', function (): void {
         ->and($invoice->publicUrl(FAKTUROWNIA))->toBe('https://acme.fakturownia.pl/invoice/abc123');
 
     Http::assertSent(fn(Request $request): bool => $request->method() === 'POST'
-        && $request['api_token'] === 'token-123'
+        && $request->hasHeader('Authorization', 'Bearer token-123')
+        && ! isset($request['api_token'])
         && $request['gov_save_and_send'] === 1
         && $request['invoice'] === [
             'kind' => 'vat',
@@ -60,7 +61,7 @@ it('creates an invoice with the token in the body', function (): void {
         ]);
 });
 
-it('reads, lists, updates and deletes invoices with the token in the query', function (): void {
+it('reads, lists, updates and deletes invoices without the token in the URL', function (): void {
     Http::fake([
         FAKTUROWNIA . '/invoices/100.json*' => Http::sequence()->push(INVOICE)->push(['buyer_email' => 'x@y.pl'] + INVOICE)->push('', 204),
         FAKTUROWNIA . '/invoices.json*' => Http::response([INVOICE, ['id' => 101] + INVOICE]),
@@ -72,9 +73,9 @@ it('reads, lists, updates and deletes invoices with the token in the query', fun
 
     Fakturownia::deleteInvoice(100);
 
-    Http::assertSent(fn(Request $request): bool => $request->url() === FAKTUROWNIA . '/invoices/100.json?api_token=token-123');
-    Http::assertSent(fn(Request $request): bool => $request->url() === FAKTUROWNIA . '/invoices.json?api_token=token-123&period=this_month&page=1&per_page=100');
-    Http::assertSent(fn(Request $request): bool => $request->method() === 'PUT' && $request['invoice'] === ['buyer_email' => 'x@y.pl'] && $request['api_token'] === 'token-123');
+    Http::assertSent(fn(Request $request): bool => $request->url() === FAKTUROWNIA . '/invoices/100.json');
+    Http::assertSent(fn(Request $request): bool => $request->url() === FAKTUROWNIA . '/invoices.json?period=this_month&page=1&per_page=100');
+    Http::assertSent(fn(Request $request): bool => $request->method() === 'PUT' && $request['invoice'] === ['buyer_email' => 'x@y.pl'] && $request->hasHeader('Authorization', 'Bearer token-123'));
     Http::assertSent(fn(Request $request): bool => $request->method() === 'DELETE');
 });
 
@@ -96,9 +97,9 @@ it('downloads documents and changes status', function (): void {
     Fakturownia::sendByEmail(100, ['a@b.pl', 'c@d.pl']);
 
     Http::assertSent(fn(Request $request): bool => str_contains($request->url(), 'print_option=duplicate'));
-    Http::assertSent(fn(Request $request): bool => str_contains($request->url(), 'attachment?api_token=token-123&kind=gov_upo'));
+    Http::assertSent(fn(Request $request): bool => str_contains($request->url(), 'attachment?kind=gov_upo'));
     Http::assertSent(fn(Request $request): bool => str_contains($request->url(), 'change_status.json?status=paid'));
-    Http::assertSent(fn(Request $request): bool => str_contains($request->url(), 'email_to=a%40b.pl%2Cc%40d.pl') && $request['api_token'] === 'token-123');
+    Http::assertSent(fn(Request $request): bool => str_contains($request->url(), 'email_to=a%40b.pl%2Cc%40d.pl') && $request->hasHeader('Authorization', 'Bearer token-123'));
     Http::assertSent(fn(Request $request): bool => str_contains($request->url(), 'send_to_ksef=yes'));
 
     expect(fn() => Fakturownia::changeStatus(100, 'archived'))->toThrow(InvalidArgumentException::class);
@@ -121,6 +122,7 @@ it('manages clients, products and payments', function (): void {
 });
 
 it('maps validation and authentication errors', function (): void {
+    config()->set('fakturownia.retry.attempts', 1);
     Http::fake(['*' => Http::sequence()
         ->push(['code' => 'error', 'message' => ['buyer_name' => ['nie może być puste'], 'positions' => ['są wymagane']]], 422)
         ->push(['code' => 'error', 'message' => 'Musisz być zalogowany'], 401)
@@ -162,4 +164,8 @@ it('uses the configured department for new invoices', function (): void {
     Fakturownia::createInvoice(new InvoiceRequest([new Position('x', netPrice: 1)], clientId: 5));
 
     Http::assertSent(fn(Request $request): bool => $request['invoice']['department_id'] === 42 && $request['invoice']['client_id'] === 5 && ! isset($request['gov_save_and_send']));
+});
+
+it('does not register the webhook route unless enabled', function (): void {
+    $this->postJson('/fakturownia/webhook?token=x', ['id' => 1])->assertNotFound();
 });
